@@ -697,16 +697,27 @@ function dealOnce(trackIds, diffKey) {
     ids.push('t' + ti);
     t.cards.forEach((w, wi) => { const id = `w${ti}_${wi}`; cards[id] = { id, text: w, topic: ti, isTopic: false }; ids.push(id); });
   });
-  shuffle(ids);
+  return { cards, topics, ...layoutDeal(ids, d) };
+}
+// 카드 묶음을 섞어서 B(열)와 C(덱)에 깐다
+function layoutDeal(ids, d) {
+  ids = shuffle(ids.slice());
   const cols = [];
   for (let c = 0; c < d.slots; c++) {
     const take = ids.splice(0, c + d.colBase);
     cols.push({ down: take.slice(0, -1), up: take.slice(-1) });
   }
-  return {
-    cards, topics, cols, slots: Array.from({ length: d.slots }, () => ({ topic: null, placed: [] })),
-    stock: ids, waste: [], completed: [], moves: 0
-  };
+  return { cols, slots: Array.from({ length: d.slots }, () => ({ topic: null, placed: [] })), stock: ids, waste: [], completed: [], moves: 0 };
+}
+// 같은 카드로 위치만 새로 섞기. 이동 제한도 새 배치 기준으로 다시 잰다 (못 푸는 배치면 다시 섞음)
+function reshuffle(g) {
+  const d = DIFFS[g.diff], ids = Object.keys(g.cards);
+  for (let i = 0; i < 40; i++) {
+    const s = { cards: g.cards, topics: g.topics, ...layoutDeal(ids, d) };
+    const best = simulate(s);
+    if (best !== null) return { ...s, limit: Math.ceil(best * d.slack) + 5 };
+  }
+  return null;
 }
 
 function newStage(stage) {
@@ -774,6 +785,15 @@ const addDays = (key, n) => { const [y, m, d] = key.split('-').map(Number); retu
 const FREEZE_COST = 1000, FREEZE_MAX = 2, REPAIR_COST = 1500;
 const attended = rec => !!(rec && rec.g);
 const chainEnding = (days, k) => { let n = 0; while (days[k]) { if (attended(days[k])) n++; k = addDays(k, -1); } return n; };
+// 보호권 개수 = 지금까지 산 개수 − 달력에서 보호권으로 메운 날 수.
+// 따로 세어 두면 기기 동기화 때 '메운 날'과 '남은 개수'가 서로 다른 기기 것으로 합쳐져 차감이 사라질 수 있어서 매번 계산한다
+const freezesUsed = (days = store.get('days', {})) => Object.values(days).filter(r => r && r.f && !attended(r)).length;
+function freezeCount() {
+  if (progress.freezeBought == null) { // 예전 기록: 보호권을 써도 개수가 안 줄던 버그가 있어서 남은 개수를 산 개수로 본다
+    progress.freezeBought = progress.freezes || 0; delete progress.freezes; saveProgress();
+  }
+  return Math.max(0, progress.freezeBought - freezesUsed());
+}
 function streakInfo() {
   applyFreezes();
   const days = store.get('days', {});
@@ -781,11 +801,11 @@ function streakInfo() {
   const cur = chainEnding(days, days[today] ? today : addDays(today, -1));
   let best = 0, run = 0, prev = null;
   Object.keys(days).sort().forEach(d => { const a = attended(days[d]) ? 1 : 0; run = prev && addDays(prev, 1) === d ? run + a : a; best = Math.max(best, run); prev = d; });
-  return { cur, best, total: Object.values(days).filter(attended).length, today: attended(days[today]), freezes: progress.freezes || 0 };
+  return { cur, best, total: Object.values(days).filter(attended).length, today: attended(days[today]), freezes: freezeCount() };
 }
 // 빠진 날이 있으면 보호권으로 메운다. 빠진 날을 전부 메울 수 있을 때만 사용 (모자라면 어차피 끊기므로 아껴 둠)
 function applyFreezes() {
-  const n = progress.freezes || 0;
+  const n = freezeCount();
   if (!n) return;
   const days = store.get('days', {}), today = dayKey(), yesterday = addDays(today, -1);
   if (days[yesterday]) return;
@@ -796,9 +816,9 @@ function applyFreezes() {
   if (!gap.length || gap.length > n) return;
   gap.forEach(k => { days[k] = { f: 1 }; });
   store.set('days', days);
-  progress.freezes = n - gap.length;
   progress.freezeNotice = gap.length;
   saveProgress();
+  touch();
 }
 // 수리: 어제 하루만 빠져서 끊긴 경우, 오늘 안에 코인으로 어제를 메운다
 function repairInfo() {
@@ -818,12 +838,12 @@ function repairStreak() {
   toast(`🔧 연속 출석 복구! (−🪙${REPAIR_COST})`, 'good');
 }
 function buyFreeze() {
-  if ((progress.freezes || 0) >= FREEZE_MAX) { toast(`보호권은 최대 ${FREEZE_MAX}개까지 가질 수 있어요`, 'bad'); return; }
+  if (freezeCount() >= FREEZE_MAX) { toast(`보호권은 최대 ${FREEZE_MAX}개까지 가질 수 있어요`, 'bad'); return; }
   if (!spend(FREEZE_COST)) return;
-  progress.freezes = (progress.freezes || 0) + 1;
+  progress.freezeBought++;
   saveProgress();
   touch();
-  toast(`❄️ 연속 출석 보호권 +1 (보유 ${progress.freezes}/${FREEZE_MAX})`, 'good');
+  toast(`❄️ 연속 출석 보호권 +1 (보유 ${freezeCount()}/${FREEZE_MAX})`, 'good');
 }
 function markAttendance(won) {
   applyFreezes();
@@ -845,7 +865,7 @@ function notify(html) {
 }
 
 // ---------- 미션 (일일 3개 · 주간 3개, 날짜로 정해져서 새로고침해도 그대로) ----------
-const DAILY_REWARD = 50, WEEKLY_REWARD = 500;
+const DAILY_REWARD = 100, WEEKLY_REWARD = 700;
 const MISSIONS = {
   daily: [
     { id: 'clear',   ev: 'clear',   targets: [1, 2],      text: n => `단계 ${n}판 클리어` },
@@ -1034,9 +1054,16 @@ function retry() {
   if (!G) return;
   syncHearts();
   if (progress.hearts <= 0) return openQuiz();
-  Object.assign(G, JSON.parse(G.initial), { history: [], limit: G.baseLimit || G.limit, fail: null, settled: false, undoUsed: false, wrongDrops: 0 });
+  const r = reshuffle(G);
+  if (r) {
+    Object.assign(G, { cols: r.cols, slots: r.slots, stock: r.stock, waste: r.waste, completed: r.completed, moves: 0, over: false, won: false });
+    G.limit = G.baseLimit = r.limit;
+    G.initial = snapshot(G);
+  } else Object.assign(G, JSON.parse(G.initial), { limit: G.baseLimit || G.limit });
+  Object.assign(G, { history: [], fail: null, settled: false, undoUsed: false, wrongDrops: 0 });
   hideOverlays();
   render(); saveGame();
+  toast(`🔀 같은 카드, 새 배치 · ${G.limit}번 안에 클리어`);
 }
 function startStage() {
   syncHearts();
@@ -1997,6 +2024,10 @@ function mergeSaves(local, remote) {
     else if (attended(r)) days[k] = r;
   });
   if (Object.keys(days).length) keys.days = JSON.stringify(days);
+  // 보호권 산 개수는 늘기만 하므로 큰 쪽 (남은 개수는 합친 달력에서 다시 계산됨)
+  const prA = parse(base.keys.progress, null), prB = parse(other.keys.progress, null);
+  const bought = p => p ? (p.freezeBought != null ? p.freezeBought : (p.freezes || 0)) : 0;
+  if (prA && prB) { prA.freezeBought = Math.max(bought(prA), bought(prB)); delete prA.freezes; keys.progress = JSON.stringify(prA); }
   const mA = parse(base.keys.mistakes, {}), mB = parse(other.keys.mistakes, {});
   const mistakes = { ...mA };
   Object.entries(mB).forEach(([k, n]) => { mistakes[k] = Math.max(mistakes[k] || 0, n); });
