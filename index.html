@@ -1223,14 +1223,35 @@ function recordMistake(src, dst) {
   if (other === null || other === mine) return;
   G.mistakes = G.mistakes || {};
   G.wrongDrops = (G.wrongDrops || 0) + 1;
-  const all = store.get('mistakes', {});
+  const mc = mistakeCounts(), mineDev = mc.dev[deviceId()] = mc.dev[deviceId()] || {};
   [mine, other].forEach(t => {
     G.mistakes[t] = (G.mistakes[t] || 0) + 1;
     const name = G.topics[t].name;
-    all[name] = (all[name] || 0) + 1;
+    mineDev[name] = (mineDev[name] || 0) + 1;
   });
-  store.set('mistakes', all);
+  store.set('mistakeCounts', mc);
   saveGame();
+}
+
+// 누적 '헷갈린 주제'는 기기마다 따로 세고 합계를 보여 준다.
+// (예전엔 기기 간 동기화 때 주제마다 큰 쪽 숫자만 남겨서, 두 기기에서 따로 쌓인 횟수가 사라졌다)
+// mistakeCounts = { resetAt: 초기화한 시각, dev: { 기기ID: { 주제: 횟수 } } }
+// 예전 형식('mistakes' = { 주제: 횟수 })은 초기화 전까지 기본값으로 더한다.
+function deviceId() {
+  let id = localStorage.getItem('meditaire:devId');
+  if (!id) { id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8); try { localStorage.setItem('meditaire:devId', id); } catch (_) {} }
+  return id;
+}
+function mistakeCounts() {
+  const mc = store.get('mistakeCounts', null);
+  return mc && typeof mc.dev === 'object' ? mc : { resetAt: 0, dev: {} };
+}
+function mistakeTotals() {
+  const mc = mistakeCounts(), all = {};
+  const add = o => Object.entries(o || {}).forEach(([n, c]) => { if (c > 0) all[n] = (all[n] || 0) + c; });
+  if (!mc.resetAt) add(store.get('mistakes', {}));
+  Object.values(mc.dev).forEach(add);
+  return all;
 }
 
 function hint() {
@@ -1556,7 +1577,7 @@ function showMenu() {
   renderMenuStatus();
   const nb = bookmarks().length;
   $('#mBmCount').textContent = nb ? `(${nb})` : '';
-  const allMk = Object.entries(store.get('mistakes', {})).sort((a, b) => b[1] - a[1]).slice(0, 12);
+  const allMk = Object.entries(mistakeTotals()).sort((a, b) => b[1] - a[1]).slice(0, 12);
   $('#menuMistakeWrap').classList.toggle('hidden', !allMk.length);
   $('#menuMistakes').innerHTML = allMk.map(([n, c]) => `<span class="chip">${esc(n)} <small>${c}</small></span>`).join('');
   hideOverlays();
@@ -1749,7 +1770,7 @@ function exportCode() {
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (!k || !k.startsWith('meditaire:')) continue;
+      if (!k || !k.startsWith('meditaire:') || k === 'meditaire:devId') continue;
       let v = localStorage.getItem(k);
       // 진행 중인 판의 되돌리기 기록은 코드가 너무 길어져서 뺀다 (판 자체는 그대로 옮겨짐)
       if (k === 'meditaire:game') { try { v = JSON.stringify({ ...JSON.parse(v), history: [] }); } catch (_) {} }
@@ -1932,7 +1953,7 @@ $('#bmList').addEventListener('click', e => {
   const c = e.target.closest('[data-bmtopic]');
   if (c) copyText(dbText(c.dataset.bmtopic) + '\n\n' + bmText(bookmarks().filter(b => b.topic === c.dataset.bmtopic)), '📋 복사했어요 — AI 채팅에 붙여넣으세요');
 });
-$('#btnMistakeReset').addEventListener('click', () => { if (confirm('헷갈린 주제 누적 기록을 지울까요?')) { store.del('mistakes'); touch(); showMenu(); } });
+$('#btnMistakeReset').addEventListener('click', () => { if (confirm('헷갈린 주제 누적 기록을 지울까요?')) { store.del('mistakes'); store.set('mistakeCounts', { resetAt: Date.now(), dev: {} }); touch(); showMenu(); } });
 $('#optSound').addEventListener('change', e => { settings.sound = e.target.checked; saveSettings(); if (settings.sound) sfx.test(); });
 $('#btnQuizClose').addEventListener('click', closeQuiz);
 $('#btnQuizNext').addEventListener('click', nextQuestion);
@@ -1987,7 +2008,7 @@ window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer
 // 공개용 anon 키: 서버의 행 수준 보안(RLS)으로 로그인한 본인 기록만 읽고 쓸 수 있다.
 const SUPABASE_URL = 'https://ayumvsgjltfnsymxmnaf.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF5dW12c2dqbHRmbnN5bXhtbmFmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA0ODk5MjcsImV4cCI6MjEwNjA2NTkyN30.dNJrqmzWQOfwy5UhiljlZXd5TZZhv90U-JWlMndDyfQ';
-const SYNC_KEYS = ['progress', 'game', 'days', 'missions', 'mistakes', 'customPacks', 'settings', 'stats', 'bookmarks'];
+const SYNC_KEYS = ['progress', 'game', 'days', 'missions', 'mistakes', 'mistakeCounts', 'customPacks', 'settings', 'stats', 'bookmarks'];
 const sync = { sb: null, user: null, state: 'loading', busy: false, again: false, timer: null };
 
 // "최근 플레이 시각": 실제로 플레이 · 구매 · 설정 변경을 했을 때만 갱신 → 두 기기 중 누가 최신인지 판단
@@ -2032,6 +2053,21 @@ function mergeSaves(local, remote) {
   const mistakes = { ...mA };
   Object.entries(mB).forEach(([k, n]) => { mistakes[k] = Math.max(mistakes[k] || 0, n); });
   if (Object.keys(mistakes).length) keys.mistakes = JSON.stringify(mistakes);
+  // 기기별 횟수: 더 나중에 초기화한 쪽을 따르고, 같으면 기기 · 주제마다 큰 쪽 (각 기기 숫자는 늘기만 함)
+  const cA = parse(base.keys.mistakeCounts, null), cB = parse(other.keys.mistakeCounts, null);
+  if (cA || cB) {
+    const a = cA && cA.dev ? cA : { resetAt: 0, dev: {} }, b = cB && cB.dev ? cB : { resetAt: 0, dev: {} };
+    let mc;
+    if ((a.resetAt || 0) !== (b.resetAt || 0)) mc = (a.resetAt || 0) > (b.resetAt || 0) ? a : b;
+    else {
+      mc = { resetAt: a.resetAt || 0, dev: JSON.parse(JSON.stringify(a.dev)) };
+      Object.entries(b.dev).forEach(([d, o]) => {
+        const t = mc.dev[d] = mc.dev[d] || {};
+        Object.entries(o || {}).forEach(([n, c]) => { t[n] = Math.max(t[n] || 0, c); });
+      });
+    }
+    keys.mistakeCounts = JSON.stringify(mc);
+  }
   // ★: 키워드마다 더 나중에 바뀐 기록(저장 또는 삭제)을 따른다
   const bm = new Map();
   parse(base.keys.bookmarks, []).concat(parse(other.keys.bookmarks, [])).forEach(b => { const k = bmKey(b.w, b.topic); if (!bm.has(k) || (b.at || 0) > (bm.get(k).at || 0)) bm.set(k, b); });
